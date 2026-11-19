@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Quote letter parser</title>
+<meta name="robots" content="noindex, nofollow">
+<style>
+:root{--navy:#1E2761;--mag:#E6007E;--ink:#1d1d24;--mute:#5f6270;--line:#dfe1e8;--bg:#f5f6f9;--card:#fff;--soft:#f0f1f6;--warnbg:#fffbe6;--warn:#9a5b00;--err:#8a1030;--errbg:#fdecef;--ok:#1f7a4d}
+@media (prefers-color-scheme: dark){:root{--ink:#e8e9ef;--mute:#a3a7b6;--line:#2f3242;--bg:#14151c;--card:#1c1e28;--soft:#252836;--warnbg:#3a3215;--warn:#f0c674;--err:#ffb3c4;--errbg:#3d1822}}
+*{box-sizing:border-box}
+body{margin:0;font:15px/1.5 "Segoe UI",system-ui,Arial,sans-serif;color:var(--ink);background:var(--bg)}
+header{background:var(--navy);color:#fff;padding:14px 24px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+header b{font-size:17px}header span{font-size:13px;opacity:.85}
+main{max-width:1100px;margin:24px auto;padding:0 16px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:22px 24px;margin-bottom:18px}
+h1{font-size:20px;margin:0 0 6px}h2{font-size:16px;margin:0 0 10px}.mute{color:var(--mute)}.small{font-size:13px}
+.drop{border:2px dashed #b9bdcc;border-radius:10px;padding:26px;text-align:center;cursor:pointer;margin:14px 0 6px;transition:.15s}
+.drop.over{border-color:var(--mag);background:rgba(230,0,126,.05)}
+.drop b{display:block;font-size:16px;margin-bottom:4px}
+#filelist{font-size:13px;color:var(--mute);margin:6px 0 0;max-height:130px;overflow:auto}
+label{display:block;font-weight:600;margin:14px 0 6px}
+input[type=text]{width:100%;max-width:420px;padding:9px 11px;border:1px solid #c9ccd6;border-radius:6px;font:inherit;background:var(--card);color:var(--ink)}
+details summary{cursor:pointer;font-weight:600;margin-top:12px}
+button,.btn{display:inline-block;background:var(--navy);color:#fff;border:0;border-radius:6px;padding:10px 18px;font:inherit;font-weight:600;cursor:pointer;text-decoration:none;margin-top:16px}
+button.mag,.btn.mag{background:var(--mag)}button:disabled{opacity:.45;cursor:not-allowed}
+.status{margin-top:14px;font-size:13.5px;color:var(--mute);min-height:20px}
+.bar{height:6px;background:var(--soft);border-radius:4px;overflow:hidden;margin-top:6px;display:none}.bar i{display:block;height:100%;width:0;background:var(--mag);transition:width .2s}
+.err{background:var(--errbg);color:var(--err);padding:10px 12px;border-radius:6px;margin-top:12px;display:none}
+.kpis{display:flex;gap:28px;flex-wrap:wrap;margin:6px 0 4px}.kpis b{display:block;font-size:20px}
+.scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;font-size:13.5px}
+th,td{padding:7px 8px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
+th{background:var(--soft);font-weight:600;white-space:nowrap}td.n{text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}
+td.ins{min-width:210px}td.src{max-width:230px;word-break:break-all;font-size:12.5px;color:var(--mute)}
+tr.inf td{background:var(--warnbg)}.tag{display:inline-block;font-size:11.5px;padding:1px 7px;border-radius:10px;background:var(--warnbg);color:var(--warn);margin-left:4px}
+ul{margin:6px 0 0 18px;padding:0}li{margin:3px 0}
+#results{display:none}
+@media (max-width:600px){header{padding:12px 16px}.card{padding:18px 16px}}
+</style>
+</head>
+<body>
+<header><b>Quote letter parser</b><span>Runs in your browser. Letters never leave this computer.</span></header>
+<main>
+  <div class="card" id="input">
+    <h1>Build the underlying schedule</h1>
+    <p class="mute">Add every quote, binder or declarations letter for one tower (one PDF per carrier). You get the
+      Summary of Underlying Coverages workbook with a Parser review tab.</p>
+    <div class="drop" id="drop" tabindex="0" role="button" aria-label="Choose PDF letters">
+      <b>Drop PDF letters here</b><span class="mute small">or click to choose files</span>
+    </div>
+    <input type="file" id="pdfs" accept=".pdf,application/pdf" multiple hidden>
+    <div id="filelist"></div>
+    <details>
+      <summary>Fill my own rater template instead (optional)</summary>
+      <p class="mute small">An .xlsx or .xlsm with a "Summary of Underlying Coverages" sheet. Leave empty for a fresh schedule.</p>
+      <input type="file" id="template" accept=".xlsx,.xlsm">
+      <label for="outname">Output file name (optional)</label>
+      <input type="text" id="outname" placeholder="e.g. NVIDIA_2026_underlying_schedule">
+    </details>
+    <button class="mag" id="go" disabled>Parse letters</button>
+    <div class="status" id="status">Starting Python (first visit downloads about 20 MB, then it's cached)...</div>
+    <div class="bar" id="bar"><i></i></div>
+    <div class="err" id="err"></div>
+  </div>
+
+  <div id="results">
+    <div class="card">
+      <h1 id="rname"></h1>
+      <div class="kpis" id="kpis"></div>
+      <a class="btn mag" id="dl">Download workbook</a>
+      <button id="again">Parse another tower</button>
+    </div>
+    <div class="card" id="xcard"><h2>Cross-checks</h2><ul id="xchecks"></ul></div>
+    <div class="card"><h2>Schedule</h2>
+      <div class="scroll"><table>
+        <thead><tr><th>#</th><th>Insurer</th><th>QS</th><th style="text-align:right">Limit</th><th style="text-align:right">Part of</th>
+        <th style="text-align:right">Attachment</th><th style="text-align:right">Premium</th><th>Policy #</th><th>Followed</th><th>Source file</th></tr></thead>
+        <tbody id="rows"></tbody></table></div>
+      <p class="mute small">Check the Parser review tab in the workbook for attachment continuity and rates.</p>
+    </div>
+  </div>
+
+  <div class="card small mute">
+    <h2 style="color:var(--ink)">Tips</h2>
+    <ul>
+      <li>Use the newest version of each letter. Two files for the same carrier, layer and limit: the newer one is kept and the other is listed as skipped.</li>
+      <li>Scanned letters with no text layer can't be read. Run them through Acrobat's Scan &amp; OCR first.</li>
+      <li>No primary letter? The primary row is rebuilt from the excess letters' underlying schedules and highlighted yellow.</li>
+    </ul>
+  </div>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const worker = new Worker("worker.js");
+let ready = false, busy = false, chosen = [], dlUrl = null;
+
+function setStatus(t) { $("status").textContent = t; }
+function showErr(t) { const e = $("err"); e.textContent = t; e.style.display = t ? "block" : "none"; }
+function refresh() { $("go").disabled = !(ready && chosen.length && !busy); }
+function el(tag, text, cls) { const e = document.createElement(tag); if (text != null) e.textContent = text; if (cls) e.className = cls; return e; }
+
+function setFiles(list) {
+  chosen = [...list].filter(f => f.name.toLowerCase().endsWith(".pdf"));
+  const fl = $("filelist"); fl.textContent = "";
+  if (list.length && !chosen.length) showErr("No PDFs in that selection.");
+  else showErr("");
+  if (chosen.length) {
+    fl.appendChild(el("div", `${chosen.length} PDF${chosen.length > 1 ? "s" : ""} selected:`));
+    chosen.forEach(f => fl.appendChild(el("div", "  " + f.name)));
+  }
+  refresh();
+}
+
+const drop = $("drop");
+drop.onclick = () => $("pdfs").click();
+drop.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); $("pdfs").click(); } };
+$("pdfs").onchange = (e) => setFiles(e.target.files);
+["dragenter", "dragover"].forEach(ev => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add("over"); }));
+["dragleave", "drop"].forEach(ev => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.remove("over"); }));
+drop.addEventListener("drop", (e) => setFiles(e.dataTransfer.files));
+
+$("go").onclick = async () => {
+  busy = true; refresh(); showErr("");
+  $("results").style.display = "none";
+  $("bar").style.display = "block"; $("bar").firstElementChild.style.width = "0";
+  const files = await Promise.all(chosen.map(async f => ({ name: f.name, buf: await f.arrayBuffer() })));
+  const t = $("template").files[0];
+  const template = t ? { name: t.name, buf: await t.arrayBuffer() } : null;
+  worker.postMessage({ files, template, outname: $("outname").value }, [...files.map(f => f.buf), ...(template ? [template.buf] : [])]);
+};
+
+$("again").onclick = () => {
+  $("results").style.display = "none"; $("pdfs").value = ""; $("template").value = ""; $("outname").value = "";
+  setFiles([]); setStatus("Ready."); window.scrollTo(0, 0);
+};
+
+function render(res, bytes) {
+  const name = res.out_name;
+  const mime = name.endsWith(".xlsm") ? "application/vnd.ms-excel.sheet.macroEnabled.12"
+    : "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+  if (dlUrl) URL.revokeObjectURL(dlUrl);
+  dlUrl = URL.createObjectURL(new Blob([bytes], { type: mime }));
+  $("dl").href = dlUrl; $("dl").download = name;
+  $("rname").textContent = name;
+
+  const k = $("kpis"); k.textContent = "";
+  [[chosen.length, "letters read"], [res.rows.length, "rows written"], [res.retention, "primary retention (G3)"],
+   [res.top, "top of tower"], [res.notes.length, "cross-checks"]].forEach(([v, l]) => {
+    const d = el("div"); d.appendChild(el("b", String(v))); d.appendChild(el("span", l, "mute small")); k.appendChild(d);
+  });
+
+  const x = $("xchecks"); x.textContent = "";
+  res.notes.forEach(n => x.appendChild(el("li", n)));
+  $("xcard").style.display = res.notes.length ? "block" : "none";
+
+  const tb = $("rows"); tb.textContent = "";
+  res.rows.forEach((r, i) => {
+    const tr = el("tr", null, r.inferred ? "inf" : "");
+    tr.appendChild(el("td", String(i + 1)));
+    const ins = el("td", r.insurer, "ins"); if (r.inferred) ins.appendChild(el("span", "rebuilt", "tag")); tr.appendChild(ins);
+    tr.appendChild(el("td", r.qs));
+    ["limit", "part_of", "attachment", "premium"].forEach(c => tr.appendChild(el("td", r[c], "n")));
+    tr.appendChild(el("td", r.policy)); tr.appendChild(el("td", r.followed)); tr.appendChild(el("td", r.source, "src"));
+    tb.appendChild(tr);
+    if (r.notes.length) {
+      const nr = el("tr", null, r.inferred ? "inf" : ""); nr.appendChild(el("td"));
+      const td = el("td", null, "small"); td.colSpan = 9; const ul = el("ul");
+      r.notes.forEach(n => ul.appendChild(el("li", n))); td.appendChild(ul); nr.appendChild(td); tb.appendChild(nr);
+    }
+  });
+  $("results").style.display = "block";
+  $("results").scrollIntoView({ behavior: "smooth" });
+}
+
+worker.onmessage = (e) => {
+  const m = e.data;
+  if (m.type === "status") setStatus(m.text);
+  else if (m.type === "ready") { ready = true; setStatus("Ready. Add the letters and click Parse letters."); refresh(); }
+  else if (m.type === "progress") { setStatus(m.text); $("bar").firstElementChild.style.width = (100 * m.done / m.total) + "%"; }
+  else if (m.type === "done") {
+    busy = false; refresh(); $("bar").style.display = "none";
+    setStatus(`Done: ${m.result.rows.length} rows from ${chosen.length} letters.`);
+    render(m.result, m.bytes);
+  } else if (m.type === "error") {
+    busy = false; refresh(); $("bar").style.display = "none"; setStatus(""); showErr(m.text);
+  }
+};
+worker.onerror = (e) => { busy = false; refresh(); showErr("Something went wrong loading the parser: " + e.message); };
+</script>
+</body>
+</html>
