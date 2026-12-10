@@ -39,7 +39,7 @@ NAME_TAIL = (r"(?:,? (?:Company|Corporation|Corp\.?|Co\.?|Ltd\.?|Limited|Plc|PLC
              r"Inc\.?|of|America|Pittsburgh,?|PA\.?|Pa\.?|&|and|Liability|Insurance|Specialty|Surety|Fire|"
              r"Exchange|Association|Indemnity|US|U\.S\.|Global|Risks|Mutual|Bermuda|Europe|UK))*")
 INSURER_NAME = re.compile(
-    r"([A-Z][\w&'’.\-]*(?: [A-Z&][\w&'’.,\-]*){0,6}? "
+    r"([A-Z][\w&'’.\-]*(?: (?:and (?=(?:Surplus|Marine|Casualty|Accident|Fire|Guaranty|Indemnity|Specialty|Health|Life)\b))?[A-Z&][\w&'’.,\-]*){0,6}? "
     r"(?:Insurance|Indemnity|Assurance|Casualty|Specialty|Syndicates?|Underwriters|Reinsurance)" + NAME_TAIL + r")")
 LLOYDS_NAME = re.compile(r"((?:Underwriters at )?Lloyd['’]?s(?:[^$\n(]*?))(?=\s{3,}|\s+\$|\s+TBD|\s*\(|\s+Primary|\s*$)", re.I)
 COMPANY_WORD = re.compile(r"insurance|indemnity|assurance|casualty|syndicate|underwriters|lloyd|reinsurance|surety", re.I)
@@ -531,11 +531,29 @@ INSURER_LABELS = (r"insurance carrier|insuring company|insurance company|issuing
                   r"insurer|issued by|carrier|company name")
 
 
+def j_is_new_label(v):
+    """A line that starts another label block (Policy Period, Premium...) ends a multi-line value."""
+    return bool(re.match(r"^\s*(?:policy period|policy #|policy number|premium|limit|retention|insured|forms?)\b", v, re.I))
+
+
 def valid_insurer(v):
     return bool(v) and bool(COMPANY_WORD.search(v)) and not re.search(r"policy number|limit of|premium", v, re.I)
 
 
+WRITING_LABEL = re.compile(r"^\s*(?:writing|issuing|insuring|underwriting|admitted|surplus lines)\s+(?:company|carrier|insurer)\b\s*:?", re.I)
+
+
 def find_insurer(doc):
+    for i, ln in enumerate(doc.lines[:60]):
+        m = WRITING_LABEL.match(ln["text"])
+        if not m or ln["ul"]:
+            continue
+        for v in [ln["text"][m.end():]] + [doc.lines[j]["text"] for j in range(i + 1, min(i + 3, len(doc.lines)))]:
+            nm, at = name_in(v)
+            if nm and valid_insurer(v):
+                return clean_insurer(nm)
+            if j_is_new_label(v):
+                break
     for i, m in label_text(doc, INSURER_LABELS):
         ln = doc.lines[i]
         if ln["ul"] or re.search(r"followed", ln["text"][:m.start(1)], re.I):
@@ -673,6 +691,36 @@ def find_retention(doc):
     return None, None
 
 
+DO_PART = re.compile(r"^\s*(?:directors\s*(?:&|and)\s*officers|d\s*&\s*o\b|management liability\b(?!\s+binder))", re.I)
+OTHER_PART = re.compile(r"^\s*(?:employment practices|epl\b|fiduciary|crime|cyber|kidnap|errors|e&o|media|"
+                        r"policy aggregate|premium|forms?\b|subjectivities)", re.I)
+CORP_RET = re.compile(r"insuring (?:agreement|clause)\s*(?:I\.?\s*)?[BC]\b|indemnif|company|entity|organi[sz]ation|corporate|"
+                      r"securities", re.I)
+
+
+def do_part_table(doc):
+    """Primary binders that list limits and retentions by coverage part.
+    Returns (D&O limit, largest corporate D&O retention)."""
+    limit, rets, inside = None, [], False
+    for i, ln in own_lines(doc):
+        t = ln["text"]
+        if DO_PART.match(t):
+            inside = True
+            amts = [money(x) for x in MONEY_ANY.findall(t)]
+            big = [a for a in amts if a and a >= 100_000]
+            if big and limit is None:
+                limit = big[0]
+            continue
+        if inside and OTHER_PART.match(t):
+            inside = False
+            if limit is not None:
+                break
+            continue
+        if inside and CORP_RET.search(t) and not re.search(r"insured person", t, re.I):
+            rets += [a for a in (money(x) for x in MONEY_ANY.findall(t)) if a is not None]
+    return limit, (max(rets) if rets else None)
+
+
 def find_followed_form(doc):
     m = re.search(r"followed (?:form|policy)\s*:\s*(?:insurer\s*:)?\s*(?:follow form of\s+)?([^\n]+)", doc.text, re.I)
     if not m:
@@ -705,6 +753,12 @@ def detect_coverages(doc):
                      "Cyber": r"\bcyber|network security", "E&O": r"errors (?:and|&) omissions|\be&o\b|tech(?:nology)? e&o"}.items():
         if re.search(pat, cov_text, re.I):
             cov[col] = True
+    # coverage parts with their own limit in this policy's limit table ("Employment Practices  $5,000,000")
+    for _, l in own_lines(doc):
+        for col, pat in {"EPL": r"employment practices|\bepl\b", "Fiduciary": r"fiduciary", "Crime": r"crime|fidelity",
+                         "Cyber": r"cyber"}.items():
+            if re.match(r"^\s*(?:" + pat + r")\b[^$]{0,60}\$\s?\d{1,3}(?:,\d{3}){2,}", l["text"], re.I):
+                cov[col] = True
     explicit = strong or any(cov.values())
     if not strong and re.search(r"directors (?:and|&) officers|\bd&o\b|boardroom|management liability", own_text[:8000], re.I):
         if re.search(r"insuring (?:clause|agreement)\s*(?:I\.)?\s*C\b|securities claim|entity coverage|"
@@ -714,6 +768,18 @@ def detect_coverages(doc):
         else:
             cov["D&O A&B"] = True
     return cov, ("stated in letter" if explicit else "default")
+
+
+LINE_PATS = {"EPL": r"employment practices|\bepl\b|\bepli\b", "Fiduciary": r"fiduciary|\bfid\b", "Crime": r"\bcrime\b|fidelity",
+             "Cyber": r"\bcyber|network security", "E&O": r"errors (?:and|&) omissions|\be&o\b"}
+
+
+def line_mentions(doc, fname):
+    """Non-D&O lines named in the file name, the letter's title lines or its coverage labels."""
+    labels = [m.group(2) for i, m in label_text(doc, COV_LABELS) if not doc.lines[i]["ul"]]
+    titles = [l["text"] for l in doc.lines[:40] if re.search(r"quot|binder|proposal|indication", l["text"], re.I)]
+    blob = " | ".join(labels + titles + [fname.replace("_", " ")])
+    return {col for col, pat in LINE_PATS.items() if re.search(pat, blob, re.I)}
 
 
 def filename_hints(fname):
@@ -844,6 +910,7 @@ class Layer:
     followed_form_insurer: Optional[str] = None
     coverages: dict = field(default_factory=dict)
     coverage_basis: str = ""
+    lines_named: set = field(default_factory=set)
     is_primary: bool = False
     inferred: bool = False
     read_mode: str = "words"
@@ -887,6 +954,9 @@ def parse_letter(path, doc=None) -> Layer:
     if L.limit is None:
         L.limit, _ = label_amount(doc, r"(?:aggregate |total layer |maximum aggregate |policy )?limits?(?:\s*\(s\))? of(?: liability| insurance)?|^limit",
                                   next_line=True)
+    part_limit, part_ret = do_part_table(doc)
+    if L.limit is None and part_limit is not None:
+        L.limit = part_limit
     if L.part_of is None:
         L.part_of, _ = label_amount(doc, r"part of")
         if L.part_of is None:
@@ -914,9 +984,12 @@ def parse_letter(path, doc=None) -> Layer:
 
     if L.retention is None:
         L.retention, _ = find_retention(doc)
+    if L.retention is None and L.is_primary and part_ret is not None:
+        L.retention = part_ret
 
     apply_filename(L)
     L.coverages, L.coverage_basis = detect_coverages(doc)
+    L.lines_named = line_mentions(doc, fname)
     L.ul_rows = underlying_rows(doc, own_key)
     L.ul_policies = ul_policy_refs(doc, own_key)
     L.primary_refs = primary_refs(doc)
@@ -1053,7 +1126,12 @@ def build_tower(layers):
                 continue
             explicit = l.coverage_basis == "stated in letter"
             if (primary.inferred and not explicit) or (not primary.inferred and not (explicit and l.coverages.get("D&O Side A Only"))):
+                own = l.coverages
                 l.coverages = dict(primary.coverages)
+                # other lines (EPL, fiduciary...) only where this excess letter names them too
+                for col in LINE_PATS:
+                    if l.coverages.get(col) and col not in l.lines_named and not own.get(col):
+                        l.coverages[col] = False
                 l.coverage_basis = "follows primary"
 
     # followed policy
@@ -1109,7 +1187,11 @@ def build_tower(layers):
         for ins, pol in l.ul_policies:
             k = carrier_key(ins)
             t = next((t for t in letters if t is not l and t.insurer and carrier_key(t.insurer) == k and t.policy_number), None)
-            if t and pol.replace(" ", "").replace("-", "") != t.policy_number.replace(" ", "").replace("-", ""):
+            if not t:
+                continue
+            a, b = (re.sub(r"[\s\-]", "", x).upper() for x in (pol, t.policy_number))
+            if a != b and not (min(len(a), len(b)) >= 5 and (a.endswith(b) or b.endswith(a)
+                                                                    or a.startswith(b) or b.startswith(a))):
                 notes.append(f"{l.insurer or l.source} schedule lists {t.insurer} policy {pol}; "
                              f"{t.insurer} letter shows {t.policy_number}")
 

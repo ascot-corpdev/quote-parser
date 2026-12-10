@@ -18,7 +18,10 @@ h1{font-size:20px;margin:0 0 6px}h2{font-size:16px;margin:0 0 10px}.mute{color:v
 .drop{border:2px dashed #b9bdcc;border-radius:10px;padding:26px;text-align:center;cursor:pointer;margin:14px 0 6px;transition:.15s}
 .drop.over{border-color:var(--mag);background:rgba(230,0,126,.05)}
 .drop b{display:block;font-size:16px;margin-bottom:4px}
-#filelist{font-size:13px;color:var(--mute);margin:6px 0 0;max-height:130px;overflow:auto}
+#filelist{font-size:13px;color:var(--mute);margin:6px 0 0;max-height:220px;overflow:auto}
+#filelist .f{display:flex;justify-content:space-between;gap:10px;padding:2px 0;border-bottom:1px solid var(--line)}
+#filelist .x,.linkbtn{background:none;border:0;color:var(--mag);cursor:pointer;font:inherit;font-size:13px;padding:0 4px;margin:0}
+#filelist .head{display:flex;justify-content:space-between;font-weight:600;color:var(--ink);margin-bottom:4px}
 label{display:block;font-weight:600;margin:14px 0 6px}
 input[type=text]{width:100%;max-width:420px;padding:9px 11px;border:1px solid #c9ccd6;border-radius:6px;font:inherit;background:var(--card);color:var(--ink)}
 details summary{cursor:pointer;font-weight:600;margin-top:12px}
@@ -46,7 +49,7 @@ ul{margin:6px 0 0 18px;padding:0}li{margin:3px 0}
     <p class="mute">Add every quote, binder or declarations letter for one tower (one PDF per carrier). You get the
       Summary of Underlying Coverages workbook with a Parser review tab.</p>
     <div class="drop" id="drop" tabindex="0" role="button" aria-label="Choose PDF letters">
-      <b>Drop PDF letters here</b><span class="mute small">or click to choose files</span>
+      <b>Drop PDF letters here</b><span class="mute small">or click to choose files. You can add more in several goes before parsing.</span>
     </div>
     <input type="file" id="pdfs" accept=".pdf,application/pdf" multiple hidden>
     <div id="filelist"></div>
@@ -68,7 +71,8 @@ ul{margin:6px 0 0 18px;padding:0}li{margin:3px 0}
       <h1 id="rname"></h1>
       <div class="kpis" id="kpis"></div>
       <a class="btn mag" id="dl">Download workbook</a>
-      <button id="again">Parse another tower</button>
+      <button id="more">Add more letters to this tower</button>
+      <button id="again">Start a new tower</button>
     </div>
     <div class="card" id="xcard"><h2>Cross-checks</h2><ul id="xchecks"></ul></div>
     <div class="card"><h2>Schedule</h2>
@@ -100,14 +104,36 @@ function showErr(t) { const e = $("err"); e.textContent = t; e.style.display = t
 function refresh() { $("go").disabled = !(ready && chosen.length && !busy); }
 function el(tag, text, cls) { const e = document.createElement(tag); if (text != null) e.textContent = text; if (cls) e.className = cls; return e; }
 
-function setFiles(list) {
-  chosen = [...list].filter(f => f.name.toLowerCase().endsWith(".pdf"));
+function fileKey(f) { return f.name.toLowerCase() + "|" + f.size; }
+
+function addFiles(list) {
+  const picked = [...list];
+  const pdfs = picked.filter(f => f.name.toLowerCase().endsWith(".pdf"));
+  const have = new Set(chosen.map(fileKey));
+  let dup = 0;
+  for (const f of pdfs) { if (have.has(fileKey(f))) dup++; else { chosen.push(f); have.add(fileKey(f)); } }
+  const skipped = picked.length - pdfs.length;
+  showErr(picked.length && !pdfs.length ? "No PDFs in that selection." : "");
+  const bits = [];
+  if (dup) bits.push(`${dup} already in the list`);
+  if (skipped) bits.push(`${skipped} not a PDF`);
+  if (bits.length) setStatus("Skipped " + bits.join(", ") + ".");
+  renderList();
+}
+
+function renderList() {
   const fl = $("filelist"); fl.textContent = "";
-  if (list.length && !chosen.length) showErr("No PDFs in that selection.");
-  else showErr("");
   if (chosen.length) {
-    fl.appendChild(el("div", `${chosen.length} PDF${chosen.length > 1 ? "s" : ""} selected:`));
-    chosen.forEach(f => fl.appendChild(el("div", "  " + f.name)));
+    const head = el("div", null, "head");
+    head.appendChild(el("span", `${chosen.length} PDF${chosen.length > 1 ? "s" : ""} in this tower`));
+    const clr = el("button", "Clear all", "linkbtn"); clr.onclick = () => { chosen = []; renderList(); };
+    head.appendChild(clr); fl.appendChild(head);
+    chosen.forEach((f, i) => {
+      const row = el("div", null, "f"); row.appendChild(el("span", f.name));
+      const x = el("button", "Remove", "x"); x.title = "Remove " + f.name;
+      x.onclick = () => { chosen.splice(i, 1); renderList(); };
+      row.appendChild(x); fl.appendChild(row);
+    });
   }
   refresh();
 }
@@ -115,10 +141,10 @@ function setFiles(list) {
 const drop = $("drop");
 drop.onclick = () => $("pdfs").click();
 drop.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); $("pdfs").click(); } };
-$("pdfs").onchange = (e) => setFiles(e.target.files);
+$("pdfs").onchange = (e) => { addFiles(e.target.files); e.target.value = ""; };
 ["dragenter", "dragover"].forEach(ev => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add("over"); }));
 ["dragleave", "drop"].forEach(ev => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.remove("over"); }));
-drop.addEventListener("drop", (e) => setFiles(e.dataTransfer.files));
+drop.addEventListener("drop", (e) => addFiles(e.dataTransfer.files));
 
 $("go").onclick = async () => {
   busy = true; refresh(); showErr("");
@@ -132,7 +158,11 @@ $("go").onclick = async () => {
 
 $("again").onclick = () => {
   $("results").style.display = "none"; $("pdfs").value = ""; $("template").value = ""; $("outname").value = "";
-  setFiles([]); setStatus("Ready."); window.scrollTo(0, 0);
+  chosen = []; renderList(); showErr(""); setStatus("Ready. Add the letters for the next tower."); window.scrollTo(0, 0);
+};
+$("more").onclick = () => {
+  setStatus(`Add the extra letters, then click Parse letters. The ${chosen.length} already listed are kept and everything is re-read together.`);
+  window.scrollTo(0, 0); $("pdfs").click();
 };
 
 function render(res, bytes) {
