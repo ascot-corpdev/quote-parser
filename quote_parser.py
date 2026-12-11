@@ -199,7 +199,10 @@ def organize(words):
         ln["words"].sort(key=lambda w: w["x0"])
         merged = []
         for w in ln["words"]:
-            if merged and w["x0"] - merged[-1]["x1"] < 0.8:
+            gap = w["x0"] - merged[-1]["x1"] if merged else None
+            # glue pieces of one word split by the PDF; a clear overlap (bold / italic fonts with
+            # wide glyph boxes) means a space char sat between them, so keep those apart
+            if merged and -0.3 <= gap < 0.8:
                 m = merged[-1]
                 m["text"] += w["text"]
                 m["x1"] = max(m["x1"], w["x1"])
@@ -453,6 +456,60 @@ def own_layer_table(doc):
     return {}
 
 
+def header_value_table(doc):
+    """Column tables with the headers above a row of amounts and no colon, e.g.
+         Limit of Liability          Attachment Point          (Allianz)
+         $10,000,000                 $60,000,000
+    or a primary's 'Aggregate Limit of Liability ... | Retention | Sub-limit ...' row (Zurich).
+    Returns {'limit', 'attachment', 'retention', 'premium'} for the first such row on the letter's own terms."""
+    lines = doc.lines
+    for i, ln in own_lines(doc):
+        monies = [w for w in ln["words"] if is_money(w)]
+        if not monies or len(monies) != len(ln["words"]) and any(re.search(r"[A-Za-z]{3}", w["text"]) for w in ln["words"]):
+            continue
+        heads = []
+        for j in range(i - 1, max(-1, i - 7), -1):
+            hl = lines[j]
+            if hl["page"] != ln["page"] or ln["top"] - hl["top"] > 70 or hl["ul"] or hl["ulrow"]:
+                break
+            if any(is_money(w) for w in hl["words"]):
+                break
+            heads.extend(hl["words"])
+        if not heads:
+            continue
+        cols = {id(m): [] for m in monies}
+        for w in heads:
+            cx = (w["x0"] + w["x1"]) / 2
+            m = min(monies, key=lambda m: abs((m["x0"] + m["x1"]) / 2 - cx))
+            if abs((m["x0"] + m["x1"]) / 2 - cx) < 110:
+                cols[id(m)].append(w)
+        hdr_text = " ".join(w["text"] for w in heads).lower()
+        if re.search(r"\binsurer\b|\bcarrier\b|\bcompany\b", hdr_text):
+            continue                                       # an underlying / followed-policy schedule
+        out = {}
+        for m in monies:
+            ws = sorted(cols[id(m)], key=lambda w: (round(w["top"]), w["x0"]))
+            t = " ".join(w["text"] for w in ws).lower()
+            if not t:
+                continue
+            if re.search(r"sub-?\s?limit|separate|retired|each director|additional|side a", t):
+                continue
+            if "premium" in t:
+                k = "premium"
+            elif re.search(r"attach|excess of|underlying", t):
+                k = "attachment"
+            elif re.search(r"retention|deductible|\bsir\b", t):
+                k = "retention"
+            elif "limit" in t:
+                k = "limit"
+            else:
+                continue
+            out.setdefault(k, money(m["text"]))
+        if "limit" in out or "attachment" in out:
+            return out
+    return {}
+
+
 # ---------------------------------------------------------------------------
 # Label helpers
 # ---------------------------------------------------------------------------
@@ -464,7 +521,7 @@ def own_lines(doc):
 
 def label_amount(doc, label, exclude=None, next_line=False):
     rx = re.compile(r"(?:^|\s)(" + label + r")\s*[:=]?\s*\**\s*" + AMT, re.I)
-    rx_label_only = re.compile(r"(?:^|\s)(" + label + r")\s*[:=]?\s*\**\s*$", re.I)
+    rx_label_only = re.compile(r"(?:^|\s)(" + label + r")(?:\s+[A-Za-z&/(),\-]+){0,5}\s*[:=]?\s*\**\s*$", re.I)
     for i, ln in own_lines(doc):
         for m in rx.finditer(ln["text"]):
             pre = ln["text"][max(0, m.start() - 35): m.start(1)].lower() + m.group(1).lower()
@@ -627,6 +684,29 @@ def find_named_insured(doc):
     return None
 
 
+ADDRESSY = re.compile(r"\b(?:street|st\.|avenue|ave\.?|road|rd\.|drive|suite|floor|boulevard|blvd|center|centre|plaza|"
+                      r"parkway|pkwy|way|lane|p\.?o\.? box)\b|^\d+\s", re.I)
+
+
+def block_first_line(doc, li, lab_end):
+    """Topmost line of the value block to the right of a label on line li."""
+    ln = doc.lines[li]
+    lab_words = [w for w in ln["words"] if w.get("c0", 0) < lab_end]
+    x_min = (lab_words[-1]["x1"] if lab_words else 0) + 2
+    best = None
+    for j in range(li - 1, max(-1, li - 4), -1):
+        l = doc.lines[j]
+        if l["page"] != ln["page"] or ln["top"] - l["top"] > 26:
+            break
+        ws = [w for w in l["words"] if w["x0"] >= x_min]
+        if not ws or len(ws) != len(l["words"]):
+            break
+        best = " ".join(w["text"] for w in ws)
+    if best and not ADDRESSY.search(best):
+        return best.strip(" ,")
+    return None
+
+
 def _insured_for(doc, lab):
     for i, m in label_text(doc, lab):
         if doc.lines[i]["ul"]:
@@ -638,6 +718,9 @@ def _insured_for(doc, lab):
             v = value_near_label(doc, i, m.start(1), m.end(1), first_only=True)
         if not v and i + 1 < len(doc.lines):
             v = re.split(r"\s{3,}", doc.lines[i + 1]["text"].strip())[0]
+        if v and ADDRESSY.search(v) and not m.group(2).strip():
+            # label centred on a multi-line name + address block: the name is the block's first line
+            v = block_first_line(doc, i, m.end(1)) or v
         if not v or re.match(r"^\d", v) or re.search(r"address|limit|liability|excess|\$|claim|quote no|binder", v, re.I):
             continue
         v = re.split(r"\s{3,}|\s+renewal of|\s+expiring", v, flags=re.I)[0].strip(" ,")
@@ -668,7 +751,8 @@ def find_retention(doc):
     lines = doc.lines
     for i, ln in enumerate(lines):
         t = ln["text"]
-        m = re.match(r"^\s*(?:primary policy\s+)?(?:underlying\s+)?(?:sir\(?s?\)?|retentions?|self[- ]insured retention)\s*:\s*(.*)$", t, re.I)
+        m = re.match(r"^\s*(?:primary policy\s+)?(?:underlying\s+)?(?:sir\(?s?\)?|retentions?|self[- ]insured retention)"
+                     r"(?:\s+(?:each|per)\s+(?:loss|claim))?\s*:\s*(.*)$", t, re.I)
         if not m:
             continue
         amts = [money(x) for x in MONEY_ANY.findall(m.group(1))]
@@ -719,6 +803,30 @@ def do_part_table(doc):
         if inside and CORP_RET.search(t) and not re.search(r"insured person", t, re.I):
             rets += [a for a in (money(x) for x in MONEY_ANY.findall(t)) if a is not None]
     return limit, (max(rets) if rets else None)
+
+
+OPT_LIMIT = re.compile(r"limit of liability\s*:?\s*" + r"(\$\s?[\d,]+(?:\.\d+)?)" + r"\s*(?:in\s+the\s+aggregate\s+)?(?:excess of|xs|x/s)\s*" +
+                       r"(\$\s?[\d,]+(?:\.\d+)?)", re.I)
+OPT_PREM = re.compile(r"(?:total\s+)?premium\s*:?\s*(\$\s?[\d,]+(?:\.\d+)?)", re.I)
+
+
+def quote_options(doc):
+    """Letters quoting several limit options ('QUOTE OPTION 1 - $5M ... OPTION 2 - $10M').
+    Returns [(limit, attachment, premium)] in letter order, or [] when there is one option."""
+    if not re.search(r"\boption\s*(?:#\s*)?2\b", doc.text, re.I):
+        return []
+    opts = []
+    for _, ln in own_lines(doc):
+        t = ln["text"]
+        m = OPT_LIMIT.search(t)
+        if m:
+            opts.append([money(m.group(1)), money(m.group(2)), None])
+            continue
+        p = OPT_PREM.search(t)
+        if p and opts and opts[-1][2] is None and not re.search(r"terrorism|tria|minimum|earned", t, re.I):
+            opts[-1][2] = money(p.group(1))
+    opts = [tuple(o) for o in opts if o[0]]
+    return opts if len({o[0] for o in opts}) > 1 else []
 
 
 def find_followed_form(doc):
@@ -911,6 +1019,7 @@ class Layer:
     coverages: dict = field(default_factory=dict)
     coverage_basis: str = ""
     lines_named: set = field(default_factory=set)
+    options: list = field(default_factory=list)
     is_primary: bool = False
     inferred: bool = False
     read_mode: str = "words"
@@ -954,6 +1063,11 @@ def parse_letter(path, doc=None) -> Layer:
     if L.limit is None:
         L.limit, _ = label_amount(doc, r"(?:aggregate |total layer |maximum aggregate |policy )?limits?(?:\s*\(s\))? of(?: liability| insurance)?|^limit",
                                   next_line=True)
+    hv = header_value_table(doc)
+    if L.limit is None and hv.get("limit") is not None:
+        L.limit = hv["limit"]
+    if L.attachment is None and hv.get("attachment") is not None:
+        L.attachment = hv["attachment"]
     part_limit, part_ret = do_part_table(doc)
     if L.limit is None and part_limit is not None:
         L.limit = part_limit
@@ -986,10 +1100,17 @@ def parse_letter(path, doc=None) -> Layer:
         L.retention, _ = find_retention(doc)
     if L.retention is None and L.is_primary and part_ret is not None:
         L.retention = part_ret
+    if L.retention is None and L.is_primary and hv.get("retention") is not None:
+        L.retention = hv["retention"]
 
     apply_filename(L)
     L.coverages, L.coverage_basis = detect_coverages(doc)
     L.lines_named = line_mentions(doc, fname)
+    L.options = quote_options(doc)
+    if L.options:
+        L.notes.append(f"{len(L.options)} limit options quoted: " + "; ".join(
+            f"option {k + 1}: {o[0]:,.0f} xs {o[1]:,.0f} for {o[2]:,.0f}" if o[2] else f"option {k + 1}: {o[0]:,.0f} xs {o[1]:,.0f}"
+            for k, o in enumerate(L.options)))
     L.ul_rows = underlying_rows(doc, own_key)
     L.ul_policies = ul_policy_refs(doc, own_key)
     L.primary_refs = primary_refs(doc)
@@ -1085,6 +1206,24 @@ def build_tower(layers):
     P = infer_primary(layers)
     if P:
         layers = layers + [P]
+    # letters quoting several limit options: take the one matching the layer size used in the rest of the tower
+    others = [l.limit for l in layers if l.limit and not l.options and not l.part_of]
+    typical = _mode(others) if others else None
+    for l in layers:
+        if not l.options:
+            continue
+        k = None
+        if typical is not None and not (l.limit and abs(l.limit - typical) < 1):
+            k = next((k for k, o in enumerate(l.options) if abs(o[0] - typical) < 1), None)
+        if k is None:
+            l.notes.append("Used option 1; check which option is being bound")
+        else:
+            lim, att, prem = l.options[k]
+            l.limit, l.attachment = lim, att if att is not None else l.attachment
+            if prem:
+                l.premium = prem
+            l.notes.append(f"Used option {k + 1} ({lim:,.0f}) to match the other layers; check with the broker")
+
     layers = sorted(layers, key=lambda l: (l.attachment if l.attachment is not None else 1e18, l.inferred is False))
 
     # quota share blocks: layers sharing an attachment, or an explicit part-of
